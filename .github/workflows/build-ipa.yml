@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Builds an unsigned IPA of the unmodified upstream release named by UPSTREAM_REF.
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [lunihop]
+    paths: [.github/workflows/build-ipa.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REF: andarium-1.3
+  # The 1.3 sources use an API that first appears in the iOS 27.2 SDK.
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - name: Check out the upstream release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.UPSTREAM_REF }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          brew install cmake ninja meson pkg-config autoconf automake gettext libtool gperf groff python@3.12
+          brew link --force gettext
+          python="$(brew --prefix python@3.12)/bin/python3.12"
+          echo "$(brew --prefix python@3.12)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix gettext)/bin" >> "$GITHUB_PATH"
+          "$python" -m venv "$RUNNER_TEMP/mesa-venv"
+          "$RUNNER_TEMP/mesa-venv/bin/python" -m pip install --quiet mako packaging pyyaml
+          echo "UML_MESA_PYTHON=$RUNNER_TEMP/mesa-venv/bin/python" >> "$GITHUB_ENV"
+          xcodebuild -downloadComponent MetalToolchain
+
+      - name: Download the accepted kernel, system and AOT artifacts
+        env:
+          BASE: https://github.com/imxieyi/Kernarium/releases/download/andarium-1.3
+          SYSTEM: lineage24-mainline6.18-4k-20261214-los24-r39
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/prebuilt" source/.build/kernel/artifacts
+          cd "$RUNNER_TEMP/prebuilt"
+          curl -fL --no-progress-meter --retry 5 --parallel \
+            "$BASE/android-6.18-arm64-4k-20261213-k61867r2-android-arm64.tar.gz" -o kernel.tar.gz \
+            "$BASE/$SYSTEM.tar.gz" -o system.tar.gz \
+            "$BASE/$SYSTEM-aot.tar.gz" -o aot.tar.gz
+          shasum -a 256 -c - <<'SUMS'
+          d1f2a03df395d528777b5b27108cddfade53f17ffc939dbb902a1aac9a0b0eee  kernel.tar.gz
+          a582da30c0959f20a898adb488bb3ec63cd4c6ead4516b1ee4e8b30dbd9e483d  system.tar.gz
+          db2fe32e7d048d72fcbe4980aa557b2ada9e11ccc1563634557d0f972cd92c74  aot.tar.gz
+          SUMS
+          tar -xzf kernel.tar.gz -C "$GITHUB_WORKSPACE/source/.build/kernel/artifacts"
+          tar -xzf system.tar.gz
+          tar -xzf aot.tar.gz
+          python3 "$GITHUB_WORKSPACE/source/android/lineage-24/tools/install-release.py" \
+            --source "$PWD/$SYSTEM" --aot-artifact "$PWD/$SYSTEM-aot"
+
+      # The build scripts verify a restored prefix by digest before reusing it.
+      - name: Restore built dependencies
+        id: deps
+        uses: actions/cache@v4
+        with:
+          path: source/.build/dependencies
+          key: deps-xcode27.2-${{ hashFiles('source/dependencies/**') }}
+
+      - name: Prepare dependency sources
+        working-directory: source
+        run: |
+          set -euo pipefail
+          dependencies/prepare.sh --product apple-gpu-vulkan-experiment
+          dependencies/prepare.sh --product ios-network
+
+      - name: Build dependencies
+        working-directory: source
+        run: |
+          set -euo pipefail
+          dependencies/build-apple-gpu.sh --platform ios --jobs 4
+          dependencies/build-ios-network.sh --platform ios --jobs 4
+
+      - name: Build and package the Android runtime
+        working-directory: source
+        run: |
+          set -euo pipefail
+          cmake --preset kernarium-ios-device-android
+          cmake --build --preset kernarium-ios-device-android --parallel 4
+          Kernarium/scripts/package-ios-frameworks.sh --runtimes android
+          python3 Andarium/scripts/stage-system-image.py
+
+      - name: Archive the unsigned app
+        working-directory: source
+        run: |
+          set -euo pipefail
+          xcodebuild archive -project Andarium/Andarium.xcodeproj -scheme Andarium \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/app.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO
+          mkdir -p "$RUNNER_TEMP/ipa/Payload" "$RUNNER_TEMP/out"
+          ditto "$RUNNER_TEMP/app.xcarchive/Products/Applications/Andarium.app" "$RUNNER_TEMP/ipa/Payload/Andarium.app"
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/ipa/Payload" "$RUNNER_TEMP/out/Andarium-1.3-unsigned.ipa"
+          cp Andarium/Config/Andarium.entitlements "$RUNNER_TEMP/out/"
+          cd "$RUNNER_TEMP/out" && shasum -a 256 *.ipa | tee SHA256SUMS
+
+      - name: Upload the IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-ipa
+          path: ${{ runner.temp }}/out
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
